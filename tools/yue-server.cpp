@@ -183,6 +183,7 @@ struct Job {
     std::atomic<JobStatus> status{ JobStatus::RUNNING };
     std::string            result_body;
     std::string            result_mime;
+    std::string            error;  // why a failed job failed, empty when the reason is not the request's
     std::atomic<bool>      cancel{ false };
 
     // The tracks finished so far, in order, while the job still runs: GET /job names how many there are and
@@ -284,6 +285,24 @@ static const char * job_status_str(JobStatus s) {
             return "cancelled";
     }
     return "running";
+}
+
+static std::string job_status_json(const Job & job, JobStatus status, size_t ready = 0) {
+    yyjson_mut_doc * doc  = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val * root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "status", job_status_str(status));
+    yyjson_mut_obj_add_uint(doc, root, "tracks_ready", ready);
+    if (status == JobStatus::FAILED && !job.error.empty()) {
+        yyjson_mut_obj_add_strncpy(doc, root, "error", job.error.c_str(), job.error.size());
+    }
+    char *      json = yyjson_mut_write(doc, 0, NULL);
+    std::string out  = json ? json : "{}";
+    if (json) {
+        free(json);
+    }
+    yyjson_mut_doc_free(doc);
+    return out;
 }
 
 // log capture: intercept stderr via pipe, forward to terminal + ring buffer.
@@ -676,6 +695,7 @@ static void run_transcribe(std::shared_ptr<Job> job, std::vector<float> audio, b
     active_job_set(nullptr);
     if (!ok) {
         fprintf(stderr, "[Server] Transcribe job %s failed: %s\n", job->id.c_str(), error.c_str());
+        job->error = error;
         job->status.store(job->cancel.load() ? JobStatus::CANCELLED : JobStatus::FAILED);
         return;
     }
@@ -696,6 +716,7 @@ static void run_tokenize(std::shared_ptr<Job> job, std::vector<float> audio) {
     active_job_set(nullptr);
     if (!ok) {
         fprintf(stderr, "[Server] Tokenize job %s failed: %s\n", job->id.c_str(), error.c_str());
+        job->error = error;
         job->status.store(job->cancel.load() ? JobStatus::CANCELLED : JobStatus::FAILED);
         return;
     }
@@ -806,11 +827,13 @@ static void run_job(std::shared_ptr<Job> job, Yue2Request request) {
 
     std::vector<Yue2Song> songs;
     JobTracksSink         sink = { job.get(), &request };
-    bool ok = pipeline_generate(&g_pipeline, request, &songs, server_cancel_job, (void *) &job->cancel, job_track_ready,
+    std::string error;
+    bool ok = pipeline_generate(&g_pipeline, request, &songs, &error, server_cancel_job, (void *) &job->cancel, job_track_ready,
                                 &sink);
 
     active_job_set(nullptr);
     if (!ok) {
+        job->error = error;
         job->status.store(job->cancel.load() ? JobStatus::CANCELLED : JobStatus::FAILED);
         return;
     }
@@ -1154,9 +1177,7 @@ int main(int argc, char ** argv) {
                 std::lock_guard<std::mutex> lock(job->mtx_tracks);
                 ready = job->tracks.size();
             }
-            char body[96];
-            snprintf(body, sizeof(body), "{\"status\":\"%s\",\"tracks_ready\":%zu}", job_status_str(status), ready);
-            res.set_content(body, "application/json");
+            res.set_content(job_status_json(*job, status, ready), "application/json");
             return;
         }
         // one finished track of a job still running: the same multipart as the whole result, with that track alone
@@ -1192,7 +1213,7 @@ int main(int argc, char ** argv) {
             job->cancel.store(true);
             fprintf(stderr, "[Server] Cancel requested for job %s\n", job->id.c_str());
         }
-        res.set_content(json_string("status", job_status_str(job->status.load())), "application/json");
+        res.set_content(job_status_json(*job, job->status.load()), "application/json");
     });
 
     svr.Get("/", [](const httplib::Request & req, httplib::Response & res) {

@@ -174,7 +174,7 @@ int main(int argc, char ** argv) {
         harmony = yue2_harmony_plan(r.harmony, &texts, YUE2_ABC_END);
     }
     if (!yue2_generate(&lm, &kv, std::vector<std::vector<int>>(1, prefix), {}, 1.0f, r.abc_sampling, r.lm_seed,
-                       YUE2_PHASE_ABC, &plans, nullptr, nullptr, nullptr, opening.empty() ? nullptr : &opening,
+                       YUE2_PHASE_ABC, &plans, nullptr, nullptr, nullptr, nullptr, opening.empty() ? nullptr : &opening,
                        r.harmony.active() ? &harmony : nullptr)) {
         qw3lm_kv_free(&kv);
         qw3lm_free(&lm);

@@ -414,6 +414,7 @@ static bool pipeline_continue_codes(Yue2Pipeline *           p,
                                     const std::vector<int> * negative,
                                     float                    guidance,
                                     Yue2Generation *         codes,
+                                    std::string *            error,
                                     bool (*cancelled)(void *),
                                     void * cancel_data) {
     std::vector<int> values;
@@ -424,8 +425,8 @@ static bool pipeline_continue_codes(Yue2Pipeline *           p,
     const int a     = std::clamp((int) lroundf(r.source_start * YUE2_FRAME_RATE), 0, T_src);
     const int b     = r.source_end < 0.0f ? T_src : std::clamp((int) lroundf(r.source_end * YUE2_FRAME_RATE), 0, T_src);
     if (b <= a) {
-        fprintf(stderr, "[Continue] FATAL: empty source section %.2f s .. %.2f s\n", (double) r.source_start,
-                (double) r.source_end);
+        yue2_fail(error, "[Continue]", "empty source section %.2f s .. %.2f s", (double) r.source_start,
+                  (double) r.source_end);
         return false;
     }
 
@@ -436,7 +437,7 @@ static bool pipeline_continue_codes(Yue2Pipeline *           p,
         budget = std::min(budget, (int) (r.duration * (float) YUE2_FRAME_RATE) - (b - a));
     }
     if (budget < 1) {
-        fprintf(stderr, "[Continue] FATAL: nothing left to write after the %d frames of the section\n", b - a);
+        yue2_fail(error, "[Continue]", "nothing left to write after the %d frames of the section", b - a);
         return false;
     }
     sampling.max_tokens = budget;
@@ -456,7 +457,7 @@ static bool pipeline_continue_codes(Yue2Pipeline *           p,
     pipeline_kv_capacity(p, (int) prompt.size() + 2 * ((b - a) + budget) + 3);
     std::vector<Yue2Generation> drawn;
     if (!yue2_generate(lm, &p->kv, prefixes, negatives, guidance, sampling, r.lm_seed, YUE2_PHASE_SEMANTIC, &drawn,
-                       cancelled, cancel_data)) {
+                       error, cancelled, cancel_data)) {
         return false;
     }
     codes->tokens = section;
@@ -537,6 +538,7 @@ static bool pipeline_lyric_mask(const BPETokenizer * tok, const Yue2Request & r,
 static bool pipeline_generate(Yue2Pipeline *          p,
                               const Yue2Request &     r,
                               std::vector<Yue2Song> * songs,
+                              std::string *           error,
                               bool (*cancelled)(void *) = nullptr,
                               void * cancel_data        = nullptr,
                               void (*track_ready)(void *, size_t, Yue2Song &) = nullptr,
@@ -670,7 +672,7 @@ static bool pipeline_generate(Yue2Pipeline *          p,
                     r.harmony.progressions.size());
         }
         if (!yue2_generate(lm, &p->kv, std::vector<std::vector<int>>(B, open), {}, 1.0f, abc_sampling, r.lm_seed,
-                           YUE2_PHASE_ABC, &plans, cancelled, cancel_data, nullptr,
+                           YUE2_PHASE_ABC, &plans, error, cancelled, cancel_data, nullptr,
                            r.abc_continue ? &opening : nullptr, r.harmony.active() ? &harmony : nullptr)) {
             return false;
         }
@@ -689,7 +691,7 @@ static bool pipeline_generate(Yue2Pipeline *          p,
                         "(%d of %d)\n",
                         i + 1, problem.c_str(), (long long) seed, attempt, r.plan_retries);
                 std::vector<Yue2Generation> again;
-                if (!yue2_generate(lm, &p->kv, { open }, {}, 1.0f, abc_sampling, seed, YUE2_PHASE_ABC, &again,
+                if (!yue2_generate(lm, &p->kv, { open }, {}, 1.0f, abc_sampling, seed, YUE2_PHASE_ABC, &again, error,
                                    cancelled, cancel_data, nullptr, r.abc_continue ? &opening : nullptr,
                                    r.harmony.active() ? &harmony : nullptr)) {
                     return false;
@@ -785,7 +787,7 @@ static bool pipeline_generate(Yue2Pipeline *          p,
         pipeline_kv_capacity(p, (int) prefixes[0].size() + 2 * (int) values.size() + 3);
     } else if (continued) {
         if (!pipeline_continue_codes(p, lm, r, prefixes[0], negatives.empty() ? nullptr : &negatives[0], guidance,
-                                     &codes[0], cancelled, cancel_data)) {
+                                     &codes[0], error, cancelled, cancel_data)) {
             return false;
         }
     } else {
@@ -812,9 +814,9 @@ static bool pipeline_generate(Yue2Pipeline *          p,
                 continue;
             }
             if (room < std::max(1, semantic.min_tokens)) {
-                fprintf(stderr,
-                        "[Pipeline] FATAL: the prompt and the score take %d of the model's %d tokens, so a song can "
-                        "last %.0f s and %.0f s were asked for\n",
+                yue2_fail(error, "[Pipeline]",
+                        "the prompt and the score take %d of the model's %d tokens, so a song can "
+                        "last %.0f s and %.0f s were asked for",
                         longest, p->context, room > 0 ? room / (double) YUE2_FRAME_RATE : 0.0,
                         std::max(1, semantic.min_tokens) / (double) YUE2_FRAME_RATE);
                 return false;
@@ -823,7 +825,7 @@ static bool pipeline_generate(Yue2Pipeline *          p,
             semantic.max_tokens = room;
         }
         if (resume && (int) carried.size() >= semantic.max_tokens) {
-            fprintf(stderr, "[Pipeline] FATAL: the song already has %zu frames, the length asked for holds %d\n",
+            yue2_fail(error, "[Pipeline]", "the song already has %zu frames, the length asked for holds %d",
                     carried.size(), semantic.max_tokens);
             return false;
         }
@@ -863,7 +865,7 @@ static bool pipeline_generate(Yue2Pipeline *          p,
             negative.insert(negative.end(), carried.begin(), carried.end());
         }
         if (!yue2_generate(lm, &p->kv, ar_prefixes, ar_negatives, guidance, semantic, r.lm_seed, YUE2_PHASE_SEMANTIC,
-                           &codes, cancelled, cancel_data, r.lyric_schedule.on ? &lyric_mask : nullptr,
+                           &codes, error, cancelled, cancel_data, r.lyric_schedule.on ? &lyric_mask : nullptr,
                            resume ? &carried : nullptr)) {
             return false;
         }
@@ -881,13 +883,12 @@ static bool pipeline_generate(Yue2Pipeline *          p,
     for (int i = 0; i < B; i++) {
         int T_lat = (int) codes[i].tokens.size();
         if (T_lat < 1) {
-            fprintf(stderr, "[Pipeline] FATAL: empty semantic stream\n");
+            yue2_fail(error, "[Pipeline]", "empty semantic stream");
             return false;
         }
         chunk_sizes[i] = (context - (int) prefixes[i].size() - 3) / 2;
         if (chunk_sizes[i] < 1) {
-            fprintf(stderr, "[Pipeline] FATAL: prefix %zu leaves no acoustic context in %d\n", prefixes[i].size(),
-                    context);
+            yue2_fail(error, "[Pipeline]", "prefix %zu leaves no acoustic context in %d", prefixes[i].size(), context);
             return false;
         }
         if (p->params.nar_chunk > 0 && chunk_sizes[i] > p->params.nar_chunk) {
